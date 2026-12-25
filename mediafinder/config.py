@@ -90,7 +90,16 @@ class ConfigStore:
     def __init__(self, settings: Settings):
         self.path = settings.config_path or os.path.join(
             os.path.dirname(os.path.abspath(settings.db_path)), "config.json")
-        self.box = SecretBox(os.path.dirname(self.path), settings.secret_key)
+        folder = os.path.dirname(self.path)
+        # A brand new install can't be used until someone who can read its log sets a password.
+        # The marker file keeps that true across restarts. Installs that predate it have a
+        # database, config or key already, never get a marker, and carry on as they were.
+        self._setup_marker = os.path.join(folder, "setup-pending")
+        if not any(os.path.exists(p) for p in (self.path, settings.db_path, os.path.join(folder, "secret.key"))):
+            os.makedirs(folder, exist_ok=True)
+            with open(self._setup_marker, "w", encoding="utf-8") as f:
+                f.write("Removed once a password has been set.\n")
+        self.box = SecretBox(folder, settings.secret_key)
         self._lock = threading.RLock()
         if os.path.exists(self.path):
             with open(self.path, encoding="utf-8") as f:
@@ -114,6 +123,14 @@ class ConfigStore:
         data["sources"] = [make_source("local", path=p, mode="root") for p in s.media_paths]
         data["sync_interval_minutes"] = s.sync_interval_minutes
         return data
+
+    @property
+    def setup_pending(self) -> bool:
+        return os.path.exists(self._setup_marker)
+
+    def finish_setup(self) -> None:
+        if self.setup_pending:
+            os.remove(self._setup_marker)
 
     def snapshot(self) -> dict:
         with self._lock:

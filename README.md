@@ -47,7 +47,14 @@ sudo bash /opt/mediafinder/deploy/install.sh update      # later: update in plac
 Config lives in `/etc/mediafinder.env`, data in `/var/lib/mediafinder`.
 
 ### Then, in the browser
-Open `http://<host>:8080`, go to **Settings**, and set everything up there - no config files needed. Set a password first (Settings → Security).
+Open `http://<host>:8080`. A new install asks for a **setup code** and a password of your choice. The code is in the log:
+
+```sh
+docker logs mediafinder 2>&1 | grep "setup code"          # Docker
+journalctl -u mediafinder | grep "setup code"             # systemd / LXC
+```
+
+It changes every time MediaFinder starts, so use the last one. Then go to **Settings** and set everything up there - no config files needed.
 
 ### Connect Jellyfin
 1. Click **Find servers on my network**. MediaFinder sends the same UDP broadcast Jellyfin's own apps use and lists every server that answers. (You can also enter an IP range to scan, or just type the address.)
@@ -87,7 +94,7 @@ Settings (including NAS credentials and the Jellyfin token) are saved in `/data/
 | Variable | Default | Description |
 |---|---|---|
 | `DB_PATH` | `/data/mediafinder.db` | SQLite location; `config.json` is stored beside it |
-| `MEDIAFINDER_PASSWORD` | - | Require this password (otherwise set one in the UI) |
+| `MEDIAFINDER_PASSWORD` | - | Require this password (otherwise choose one in the browser at first start) |
 | `MEDIAFINDER_SECRET_KEY` | - | Key for encrypting stored credentials (default: a key file beside the config) |
 | `BROWSE_ROOTS` | `/media,/mnt,/srv` | Folders the in-app folder browser may access (`*` = anywhere) |
 | `PORT` | `8080` | Listen port (Docker image / systemd install) |
@@ -110,7 +117,7 @@ Settings (including NAS credentials and the Jellyfin token) are saved in `/data/
 
 ## Security
 
-- **Password:** set one in **Settings → Security** (or pass `MEDIAFINDER_PASSWORD`). Until you do, the UI shows a warning and anyone who can reach the page can use it. Sessions use an HttpOnly, SameSite=Strict cookie and failed logins are throttled.
+- **Password:** a new install can't be used until you set one, with the setup code from the log (or pass `MEDIAFINDER_PASSWORD`). Installs from before this was added keep working as they were: if yours has no password, the UI shows a warning and anyone who can reach the page can use it, so set one in **Settings → Security**. Sessions use an HttpOnly, SameSite=Strict cookie and failed logins are throttled.
 - **Stored credentials are encrypted** (NAS passwords, Jellyfin token, TMDB key) in `config.json`. The key is `MEDIAFINDER_SECRET_KEY` if you set it, otherwise a `secret.key` file next to the config. Setting the env var keeps the key out of your data folder/backups. Lose the key and you just re-enter your connections.
 - **Folder access is scoped:** the in-app folder browser and "local folder" sources are limited to `BROWSE_ROOTS` (default `/media,/mnt,/srv`; `*` = anywhere). Symlink and `..` escapes are blocked.
 - **Network scans** are limited to private (LAN) ranges.

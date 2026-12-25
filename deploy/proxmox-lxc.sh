@@ -50,6 +50,8 @@ pct exec "$CTID" -- bash -c "apt-get update -qq && apt-get install -y -qq curl c
 IP="$(pct exec "$CTID" -- hostname -I | awk '{print $1}')"
 echo
 echo "Done. Container $CTID is up: http://$IP:8080"
+echo "It asks for a setup code. To see it, run on this host:"
+echo "  pct exec $CTID -- journalctl -u mediafinder | grep 'setup code'"
 echo "Tip: give it a DHCP reservation / static IP. NAS shares can be added over SMB in the UI;"
 echo "to browse a folder mounted on the Proxmox host instead, bind-mount it, e.g.:"
 echo "  pct set $CTID -mp0 /mnt/pve/nas,mp=/mnt/nas,ro=1"

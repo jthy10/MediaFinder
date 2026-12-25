@@ -33,7 +33,8 @@ fetch_code() {
 install_deps() {
   [ -d "$APP_DIR/.venv" ] || python3 -m venv "$APP_DIR/.venv"
   "$APP_DIR/.venv/bin/pip" install --quiet --upgrade pip
-  "$APP_DIR/.venv/bin/pip" install --quiet -r "$APP_DIR/requirements.txt"
+  # eager: an update also brings the libraries up to date, not only the ones that are missing
+  "$APP_DIR/.venv/bin/pip" install --quiet --upgrade --upgrade-strategy eager -r "$APP_DIR/requirements.txt"
 }
 
 case "$cmd" in
@@ -78,7 +79,9 @@ EOF
     systemctl enable --now mediafinder >/dev/null
     ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
     echo "MediaFinder is running: http://${ip:-<this-host>}:$(grep ^PORT= "$ENV_FILE" | cut -d= -f2)"
-    echo "Open it, then set a password in Settings > Security."
+    if ! grep -q ^MEDIAFINDER_PASSWORD= "$ENV_FILE"; then
+      echo "The first time, it asks for a setup code. To see it:  journalctl -u mediafinder | grep 'setup code'"
+    fi
     ;;
   update)
     fetch_code

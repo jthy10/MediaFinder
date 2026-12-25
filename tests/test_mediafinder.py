@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from mediafinder import db
 from mediafinder.app import create_app
 from mediafinder.config import ConfigStore, Settings, make_source
+from mediafinder.security import SecretBox
 from mediafinder.sources import discovery, folder, jellyfin, smb
 
 
@@ -152,10 +153,16 @@ def test_secret_key_from_env_and_wrong_key(tmp_path):
         ConfigStore(Settings(db_path=s.db_path, secret_key="other"))
 
 
+def _existing(s: Settings) -> Settings:
+    """An install from before first-time setup existed: it has a database and maybe no password."""
+    db.connect(s.db_path).close()
+    return s
+
+
 def _client(tmp_path, **kw):
     s = Settings(db_path=str(tmp_path / "d" / "t.db"), sync_on_start=False, browse_roots=[str(tmp_path / "media")], **kw)
     (tmp_path / "media" / "Movies").mkdir(parents=True, exist_ok=True)
-    return TestClient(create_app(s))
+    return TestClient(create_app(_existing(s)))
 
 
 def test_auth_flow(tmp_path):
@@ -167,7 +174,8 @@ def test_auth_flow(tmp_path):
         c.cookies.clear()
         assert c.get("/api/stats").status_code == 401
         assert c.get("/api/health").status_code == 200          # public
-        assert c.get("/api/auth/status").json() == {"required": True, "authenticated": False, "locked_by_env": False}
+        assert c.get("/api/auth/status").json() == {
+            "required": True, "setup_required": False, "authenticated": False, "locked_by_env": False}
         assert c.post("/api/auth/login", json={"password": "nope"}).status_code == 401
         assert c.post("/api/auth/login", json={"password": "correct horse"}).status_code == 200
         assert c.get("/api/stats").status_code == 200
@@ -176,6 +184,101 @@ def test_auth_flow(tmp_path):
         assert c.post("/api/auth/password", json={"current": "correct horse", "new": ""}).status_code == 200
         c.cookies.clear()
         assert c.get("/api/stats").status_code == 200
+
+
+def _fresh(tmp_path, **kw):
+    return Settings(db_path=str(tmp_path / "new" / "t.db"), sync_on_start=False, browse_roots=[str(tmp_path)], **kw)
+
+
+def _code(capsys):
+    out = capsys.readouterr().out
+    return out.split("setup code: ")[1].split()[0] if "setup code: " in out else None
+
+
+def test_new_install_is_locked_until_a_password_is_set(tmp_path, capsys):
+    with TestClient(create_app(_fresh(tmp_path))) as c:
+        code = _code(capsys)
+        for method, url in (("GET", "/api/stats"), ("GET", "/api/config"), ("POST", "/api/jellyfin/connect"),
+                            ("POST", "/api/smb/shares"), ("GET", "/api/fs/browse"), ("POST", "/api/auth/password")):
+            assert c.request(method, url, json={"new": "taken over"}).status_code == 401, url
+        assert c.get("/api/health").status_code == 200
+        assert c.get("/").status_code == 200
+        assert c.get("/api/auth/status").json() == {
+            "required": False, "setup_required": True, "authenticated": False, "locked_by_env": False}
+        assert c.post("/api/auth/login", json={"password": ""}).status_code == 401
+        assert c.post("/api/auth/setup", json={"code": "", "password": "correct horse"}).status_code == 401
+        assert c.post("/api/auth/setup", json={"code": "ÄÄÄÄ-ÄÄÄÄ", "password": "correct horse"}).status_code == 401
+        assert c.post("/api/auth/setup", json={"code": code, "password": "short"}).status_code == 400
+        assert c.post("/api/auth/setup", json={"code": f" {code.lower()} ", "password": "correct horse"}).status_code == 200
+        assert c.get("/api/stats").status_code == 200          # signed in straight away
+        c.cookies.clear()
+        assert c.get("/api/stats").status_code == 401
+        assert c.post("/api/auth/setup", json={"code": code, "password": "someone else"}).status_code == 409
+        assert c.post("/api/auth/login", json={"password": "correct horse"}).status_code == 200
+        # choosing to run without a password is still possible, and sticks
+        assert c.post("/api/auth/password", json={"current": "correct horse", "new": ""}).status_code == 200
+    with TestClient(create_app(_fresh(tmp_path))) as c:
+        assert _code(capsys) is None
+        assert c.get("/api/stats").status_code == 200
+
+
+def test_restarting_does_not_skip_setup(tmp_path, capsys):
+    codes = set()
+    for _ in range(2):
+        with TestClient(create_app(_fresh(tmp_path))) as c:
+            codes.add(_code(capsys))
+            db.connect(str(tmp_path / "new" / "t.db")).close()     # as a sync at start would
+            assert c.get("/api/stats").status_code == 401
+    assert len(codes) == 2 and None not in codes
+
+
+def test_setup_code_guessing_is_throttled(tmp_path, capsys):
+    with TestClient(create_app(_fresh(tmp_path))) as c:
+        for _ in range(5):
+            assert c.post("/api/auth/setup", json={"code": "AAAA-AAAA", "password": "x" * 10}).status_code == 401
+        assert c.post("/api/auth/setup", json={"code": _code(capsys), "password": "x" * 10}).status_code == 429
+
+
+def test_new_install_with_env_password_needs_no_setup(tmp_path, capsys):
+    with TestClient(create_app(_fresh(tmp_path, admin_password="envpass123"))) as c:
+        assert _code(capsys) is None
+        assert c.get("/api/auth/status").json()["setup_required"] is False
+        assert c.post("/api/auth/setup", json={"code": "", "password": "x" * 10}).status_code == 409
+        assert c.post("/api/auth/login", json={"password": "envpass123"}).status_code == 200
+        assert c.get("/api/stats").status_code == 200
+
+
+def test_existing_installs_without_a_password_keep_working(tmp_path, capsys):
+    for name in ("config.json", "t.db", "secret.key"):      # any one of them means it's not new
+        folder = tmp_path / name.replace(".", "-")
+        folder.mkdir()
+        s = Settings(db_path=str(folder / "t.db"), sync_on_start=False)
+        if name == "config.json":
+            (folder / name).write_text("{}")
+        elif name == "t.db":
+            db.connect(s.db_path).close()
+        else:
+            SecretBox(str(folder))
+        with TestClient(create_app(s)) as c:
+            assert c.get("/api/stats").status_code == 200, name
+            assert c.get("/api/auth/status").json()["setup_required"] is False
+        assert _code(capsys) is None
+
+
+def test_opening_a_new_database_from_several_threads(tmp_path):
+    for n in range(20):
+        errors, start = [], threading.Barrier(4)
+
+        def work():
+            start.wait()
+            try:
+                db.connect(str(tmp_path / f"{n}.db")).close()
+            except Exception as e:
+                errors.append(e)
+        threads = [threading.Thread(target=work) for _ in range(4)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        assert not errors
 
 
 def test_env_password_and_throttle(tmp_path):
@@ -204,7 +307,7 @@ def test_browse_roots_and_cidr_scoping(tmp_path):
 def test_api_end_to_end(tmp_path):
     make_tree(tmp_path)
     s = Settings(db_path=str(tmp_path.parent / (tmp_path.name + "_db") / "t.db"), sync_on_start=False, browse_roots=["*"])
-    with TestClient(create_app(s)) as c:
+    with TestClient(create_app(_existing(s))) as c:
         assert c.post("/api/sources", json={"type": "local", "path": "/nope"}).status_code == 400
         r = c.post("/api/sources", json={"type": "local", "path": str(tmp_path), "label": "NAS"})
         assert r.status_code == 200
@@ -279,7 +382,7 @@ def test_migration_from_v1_database(tmp_path):
 def test_sync_status_has_per_source_progress_and_history(tmp_path):
     make_tree(tmp_path)
     s = Settings(db_path=str(tmp_path.parent / (tmp_path.name + "_db") / "t.db"), sync_on_start=False, browse_roots=["*"])
-    with TestClient(create_app(s)) as c:
+    with TestClient(create_app(_existing(s))) as c:
         c.post("/api/sources", json={"type": "local", "path": str(tmp_path), "label": "NAS"})
         before = c.get("/api/sync/status").json()
         assert before["sources"]["NAS"]["state"] == "idle"
@@ -350,7 +453,7 @@ def test_compare_matches_by_id_then_title():
 def test_compare_api_and_csv(tmp_path):
     make_tree(tmp_path)
     s = Settings(db_path=str(tmp_path.parent / (tmp_path.name + "_db") / "t.db"), sync_on_start=False, browse_roots=["*"])
-    with TestClient(create_app(s)) as c:
+    with TestClient(create_app(_existing(s))) as c:
         c.post("/api/sources", json={"type": "local", "path": str(tmp_path / "Movies"), "label": "A", "mode": "library"})
         c.post("/api/sources", json={"type": "local", "path": str(tmp_path / "TV"), "label": "B", "mode": "library"})
         c.post("/api/sync")
@@ -469,7 +572,7 @@ def test_correction_and_tmdb_endpoints(tmp_path, monkeypatch):
     cfg_dir = tmp_path.parent / (tmp_path.name + "_db")
     s = Settings(db_path=str(cfg_dir / "t.db"), sync_on_start=False, browse_roots=["*"])
     monkeypatch.setattr(identify.Tmdb, "check_key", lambda self: None)
-    with TestClient(create_app(s)) as c:
+    with TestClient(create_app(_existing(s))) as c:
         c.post("/api/sources", json={"type": "local", "path": str(tmp_path / "Movies"),
                                      "label": "M", "mode": "library"})
         c.post("/api/sync")

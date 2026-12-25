@@ -87,7 +87,12 @@ class NewPassword(BaseModel):
     new: str = ""        # empty = remove the password
 
 
-PUBLIC_API = {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+class FirstSetup(BaseModel):
+    code: str
+    password: str
+
+
+PUBLIC_API = {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout", "/api/auth/setup"}
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -106,6 +111,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if auth.setup_required:
+            print(f"MediaFinder setup code: {auth.setup_code[:4]}-{auth.setup_code[4:]}"
+                  "  (open the web page and enter it to choose a password)", flush=True)
         tasks = [asyncio.create_task(periodic())]
         if settings.sync_on_start and sync.has_sources():
             tasks.append(asyncio.create_task(asyncio.to_thread(sync.run)))
@@ -118,9 +126,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.middleware("http")
     async def require_login(request: Request, call_next):
         p = request.url.path
-        if (p.startswith("/api/") and p not in PUBLIC_API and auth.required
-                and not auth.valid_token(request.cookies.get("mf_session"))):
-            return JSONResponse({"detail": "Not signed in"}, status_code=401)
+        if p.startswith("/api/") and p not in PUBLIC_API:
+            if auth.setup_required:
+                return JSONResponse({"detail": "Set a password first, with the setup code from the log"}, status_code=401)
+            if auth.required and not auth.valid_token(request.cookies.get("mf_session")):
+                return JSONResponse({"detail": "Not signed in"}, status_code=401)
         return await call_next(request)
 
     def conn():
@@ -139,7 +149,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/auth/status")
     def auth_status(request: Request):
         return {"required": auth.required,
-                "authenticated": (not auth.required) or auth.valid_token(request.cookies.get("mf_session")),
+                "setup_required": auth.setup_required,
+                "authenticated": not (auth.required or auth.setup_required) or auth.valid_token(request.cookies.get("mf_session")),
                 "locked_by_env": bool(settings.admin_password)}
 
     @app.post("/api/auth/login")
@@ -150,6 +161,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not auth.required or not auth.verify(body.password):
             auth.record_failure(client)
             raise HTTPException(401, "Wrong password")
+        set_session(request, response)
+        return {"ok": True}
+
+    @app.post("/api/auth/setup")
+    def first_setup(body: FirstSetup, request: Request, response: Response):
+        """Choose the password of a new install. The code in the log proves it's the owner's."""
+        client = request.client.host if request.client else "?"
+        if auth.throttled(client):
+            raise HTTPException(429, "Too many attempts - wait a minute and try again")
+        if not auth.setup_required:
+            raise HTTPException(409, "MediaFinder is already set up")
+        if not auth.check_setup_code(body.code):
+            auth.record_failure(client)
+            raise HTTPException(401, "Wrong setup code. A new one is made every time MediaFinder starts")
+        if len(body.password) < MIN_PASSWORD:
+            raise HTTPException(400, f"Use at least {MIN_PASSWORD} characters")
+        auth.set_password(body.password)
         set_session(request, response)
         return {"ok": True}
 

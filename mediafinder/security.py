@@ -1,4 +1,4 @@
-"""Secrets-at-rest encryption, optional admin password and session cookies."""
+"""Secrets-at-rest encryption, admin password, first-time setup and session cookies."""
 from __future__ import annotations
 
 import base64
@@ -13,6 +13,7 @@ from cryptography.fernet import Fernet, InvalidToken
 PREFIX = "enc:"
 SESSION_DAYS = 30
 MIN_PASSWORD = 8
+CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # nothing that looks like something else
 
 
 class SecretBox:
@@ -66,15 +67,27 @@ def check_password(password: str, record: dict) -> bool:
 
 
 class Auth:
-    """Optional single-admin login. Password comes from env (locked) or the UI (stored hashed)."""
+    """Single-admin login. Password comes from env (locked) or the UI (stored hashed).
+
+    New installs without one are locked until first-time setup, which needs the one-time code
+    from the log. Older installs without one stay open (the UI warns about it)."""
 
     def __init__(self, store, box: SecretBox, env_password: str = ""):
         self.store, self.box, self.env_password = store, box, env_password
         self._fails: dict[str, list[float]] = {}
+        self.setup_code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))   # new at every start
 
     @property
     def required(self) -> bool:
         return bool(self.env_password or self.store.snapshot().get("auth"))
+
+    @property
+    def setup_required(self) -> bool:
+        return not self.required and self.store.setup_pending
+
+    def check_setup_code(self, code: str) -> bool:
+        given = "".join(code.split()).replace("-", "").upper()
+        return hmac.compare_digest(given.encode(), self.setup_code.encode())
 
     def verify(self, password: str) -> bool:
         if self.env_password:
@@ -85,6 +98,7 @@ class Auth:
     def set_password(self, new: str) -> None:
         rec = hash_password(new) if new else None
         self.store.mutate(lambda d: d.__setitem__("auth", rec))
+        self.store.finish_setup()
 
     # --- sessions: "<expiry>.<random>.<hmac>" ---
     def make_token(self) -> str:

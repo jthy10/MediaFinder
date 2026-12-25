@@ -59,6 +59,13 @@
   <div class="row"><input id="login-pass" class="grow" type="password" placeholder="Password" autocomplete="current-password"></div>
   <div class="row"><button class="primary" id="login-btn">Sign in</button><span id="login-msg"></span></div>
 </div></div>
+<div id="setup" class="overlay hidden"><div class="card">
+  <h2>🎞️ MediaFinder</h2>
+  <div class="hint">Welcome. Choose a password to get started. The setup code is in MediaFinder's log, for example <code>docker logs mediafinder</code> or <code>journalctl -u mediafinder</code>.</div>
+  <div class="row"><input id="setup-code" class="grow" placeholder="Setup code" autocomplete="off" autocapitalize="characters" spellcheck="false"></div>
+  <div class="row"><input id="setup-pass" class="grow" type="password" placeholder="New password (min 8 characters)" autocomplete="new-password"></div>
+  <div class="row"><button class="primary" id="setup-btn">Set password</button><span id="setup-msg"></span></div>
+</div></div>
 <header>
   <h1>🎞️ MediaFinder</h1>
   <nav><button id="nav-lib" class="on">Library</button><button id="nav-cmp">Compare</button><button id="nav-set">Settings</button></nav>
@@ -485,10 +492,13 @@ $('cmp-go').onclick = () => busy($('cmp-go'), 'Comparing…', async () => {
 $('cmp-csv').onclick = () => { const q = cmpQuery(); q.set('format', 'csv'); location.href = '/api/compare?' + q; };
 
 /* ---------------- auth ---------------- */
-let authState = { required: false, authenticated: true, locked_by_env: false };
+let authState = { required: false, setup_required: false, authenticated: true, locked_by_env: false };
 function showLogin() { $('login').classList.remove('hidden'); $('login-pass').focus(); }
+function showSetup() { $('setup').classList.remove('hidden'); $('setup-code').focus(); }
 async function refreshAuth() {
   authState = await api('/api/auth/status');
+  if (authState.setup_required) { showSetup(); return false; }
+  $('setup').classList.add('hidden');
   if (authState.required && !authState.authenticated) { showLogin(); return false; }
   $('login').classList.add('hidden');
   $('logout').classList.toggle('hidden', !authState.required);
@@ -507,6 +517,12 @@ $('login-btn').onclick = async () => {
     if (await refreshAuth()) init(); } catch (e) { say($('login-msg'), e.message, 'err'); }
 };
 $('login-pass').addEventListener('keydown', e => { if (e.key === 'Enter') $('login-btn').click(); });
+$('setup-btn').onclick = async () => {
+  try { await api('/api/auth/setup', { code: $('setup-code').value, password: $('setup-pass').value });
+    $('setup-code').value = ''; $('setup-pass').value = ''; say($('setup-msg'), '');
+    if (await refreshAuth()) init(); } catch (e) { say($('setup-msg'), e.message, 'err'); }
+};
+for (const id of ['setup-code', 'setup-pass']) $(id).addEventListener('keydown', e => { if (e.key === 'Enter') $('setup-btn').click(); });
 $('logout').onclick = async () => { await api('/api/auth/logout', {}); location.reload(); };
 $('nopass-go').onclick = () => { show('set'); $('sec-card').scrollIntoView(); $('sec-new').focus(); };
 const savePw = async newPw => {
