@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, replace
 from typing import Iterable
@@ -101,7 +102,16 @@ class Item:
         return f"{self.library}\x1f" + (self.path or f"{self.title}\x1f{self.year or ''}\x1f{self.type}")
 
 
+_setup_lock = threading.Lock()
+
+
 def connect(path: str) -> sqlite3.Connection:
+    # A sync and a request can both be the first to open the database: only one may migrate it.
+    with _setup_lock:
+        return _connect(path)
+
+
+def _connect(path: str) -> sqlite3.Connection:
     if path != ":memory:":
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     conn = sqlite3.connect(path, timeout=30)
