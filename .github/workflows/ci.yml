@@ -12,11 +12,14 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.15"]     # Debian 12 (the Proxmox script) and the Docker image
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: requirements*.txt
       - run: pip install -r requirements-dev.txt
@@ -26,18 +29,23 @@ jobs:
     runs-on: ubuntu-latest
     needs: test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build image
         run: docker build -t mediafinder:ci .
       - name: Smoke test
         run: |
           docker run -d --name mf -p 8080:8080 mediafinder:ci
           for i in $(seq 1 20); do
-            curl -fsS http://localhost:8080/api/health && exit 0
+            curl -fsS http://localhost:8080/api/health && break
             sleep 1
           done
           docker logs mf
-          exit 1
+          # A new install is locked until the code from the log is used.
+          status() { curl -s -o /dev/null -w '%{http_code}' -b cookies -c cookies "$@"; }
+          test "$(status http://localhost:8080/api/stats)" = 401
+          code=$(docker logs mf 2>&1 | sed -n 's/.*setup code: \([^ ]*\).*/\1/p')
+          test "$(status --json "{\"code\":\"$code\",\"password\":\"ci-password\"}" http://localhost:8080/api/auth/setup)" = 200
+          test "$(status http://localhost:8080/api/stats)" = 200
 
   publish:
     runs-on: ubuntu-latest
@@ -47,16 +55,16 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -64,7 +72,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
